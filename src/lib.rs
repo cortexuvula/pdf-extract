@@ -295,6 +295,23 @@ fn maybe_get_name<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Op
     maybe_get_obj(doc, dict, key).and_then(|n| n.as_name().ok())
 }
 
+/// Minimum operand count the corresponding `process_stream` arm dereferences.
+/// `None` for operators whose arm does not index operands (or is unknown or
+/// variadic), so those are never skipped. Derived from the arms, not from the
+/// spec: a spec-valid content stream always meets these counts, and a stream
+/// that does not was already panicking on the index or the assert.
+fn min_operands(operator: &str) -> Option<usize> {
+    match operator {
+        "CS" | "cs" | "TJ" | "Tj" | "Tc" | "Tw" | "Tz" | "TL" | "Ts" | "gs" | "w" | "Do" => {
+            Some(1)
+        }
+        "Tf" | "m" | "l" | "Td" | "TD" => Some(2),
+        "v" | "y" | "re" => Some(4),
+        "c" | "cm" | "Tm" => Some(6),
+        _ => None,
+    }
+}
+
 fn maybe_get_array<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Vec<Object>> {
     maybe_get_obj(doc, dict, key).and_then(|n| n.as_array().ok())
 }
@@ -1610,6 +1627,26 @@ impl<'a> Processor<'a> {
         for operation in &content.operations {
             //dlog!("op: {:?}", operation);
 
+            // lopdf >= 0.46's Content::decode can turn arbitrary stream bytes
+            // (raster data, garbage inside a Form XObject) into operators:
+            // bytes that lopdf 0.42 decoded to ZERO operators can now decode
+            // into an operator with fewer operands than the arm below
+            // indexes, panicking where the lopdf 0.42 build parsed the rest
+            // of the document fine. Skip an under-arity operator instead;
+            // for the operators listed in min_operands the PDF spec fixes
+            // the operand count, so a spec-valid stream is never skipped.
+            if let Some(min) = min_operands(&operation.operator) {
+                if operation.operands.len() < min {
+                    dlog!(
+                        "skipping under-arity operator {:?} ({} operands, needs {})",
+                        operation.operator,
+                        operation.operands.len(),
+                        min
+                    );
+                    continue;
+                }
+            }
+
             match operation.operator.as_ref() {
                 "BT" => {
                     tlm = Transform2D::identity();
@@ -1863,9 +1900,20 @@ impl<'a> Processor<'a> {
                     let xobject: &Dictionary = get(&doc, resources, b"XObject");
                     let name = operation.operands[0].as_name().unwrap();
                     let xf: &Stream = get(&doc, xobject, name);
-                    let resources = maybe_get_obj(&doc, &xf.dict, b"Resources").and_then(|n| n.as_dict().ok()).unwrap_or(resources);
-                    let contents = get_contents(xf);
-                    self.process_stream(&doc, contents, resources, &media_box, output, page_num)?;
+                    // Only a /Subtype /Form XObject carries a content stream.
+                    // Image XObjects hold raster data: lopdf >= 0.46 decodes
+                    // those bytes into graphics operators that the arms below
+                    // index unchecked (lopdf 0.42 decoded them to nothing), so
+                    // recursing into a non-Form XObject panics on documents
+                    // that used to parse fine. Skip anything that is not /Form.
+                    let subtype = maybe_get_name(&doc, &xf.dict, b"Subtype");
+                    if subtype != Some(b"Form" as &[u8]) {
+                        dlog!("skipping XObject Subtype={:?} (not /Form)", subtype);
+                    } else {
+                        let resources = maybe_get_obj(&doc, &xf.dict, b"Resources").and_then(|n| n.as_dict().ok()).unwrap_or(resources);
+                        let contents = get_contents(xf);
+                        self.process_stream(&doc, contents, resources, &media_box, output, page_num)?;
+                    }
                 }
                 _ => { dlog!("unknown operation {:?}", operation); }
 
